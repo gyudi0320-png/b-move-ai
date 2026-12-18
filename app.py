@@ -1,64 +1,75 @@
+"""B-Move AI 블로그 스튜디오 — 팀이 같이 쓰는 네이버 블로그 자동화 앱.
+
+실행: streamlit run app.py
+"""
 import streamlit as st
-import google.generativeai as genai
 
-# --- 페이지 설정 ---
-st.set_page_config(page_title="B-Move AI 블로그 코치", page_icon="💪", layout="wide")
+from blogapp import auth, db
 
-st.title("💪 B-Move Gym: AI 블로그 코치")
-st.markdown("매니저님! 주제만 던져주시면 **노출 잘 되는 제목**과 **글감**을 짜드립니다.")
-st.divider()
+st.set_page_config(page_title="B-Move AI 블로그 스튜디오", page_icon="💪", layout="wide")
+db.init_db()
 
-# --- 사이드바: API 키 입력 ---
+
+def first_run_setup():
+    st.title("💪 B-Move AI 블로그 스튜디오 — 처음 설정")
+    st.info("아직 계정이 없습니다. 관리자 계정을 먼저 만들어 주세요. 팀원 계정은 로그인 후 '관리자' 메뉴에서 추가합니다.")
+    with st.form("setup"):
+        username = st.text_input("아이디")
+        name = st.text_input("이름", value="매니저")
+        pw = st.text_input("비밀번호 (8자 이상)", type="password")
+        pw2 = st.text_input("비밀번호 확인", type="password")
+        if st.form_submit_button("관리자 계정 만들기", type="primary"):
+            if not username or len(pw) < 8:
+                st.error("아이디와 8자 이상 비밀번호를 입력해 주세요.")
+            elif pw != pw2:
+                st.error("비밀번호가 서로 다릅니다.")
+            else:
+                db.create_user(username.strip(), name.strip() or username, auth.hash_password(pw), "admin")
+                st.success("관리자 계정을 만들었습니다. 로그인해 주세요.")
+                st.rerun()
+
+
+def login_page():
+    st.title("💪 B-Move AI 블로그 스튜디오")
+    st.caption("키워드 추천 → 경쟁 글 분석 → AI 글쓰기 → 이미지 생성 → 네이버 업로드")
+    with st.form("login"):
+        username = st.text_input("아이디")
+        pw = st.text_input("비밀번호", type="password")
+        if st.form_submit_button("로그인", type="primary"):
+            user = auth.authenticate(username, pw)
+            if user:
+                st.session_state.user = user
+                st.rerun()
+            else:
+                st.error("아이디 또는 비밀번호가 맞지 않습니다.")
+
+
+if db.count_users() == 0:
+    first_run_setup()
+    st.stop()
+
+if "user" not in st.session_state:
+    login_page()
+    st.stop()
+
+user = st.session_state.user
 with st.sidebar:
-    st.header("🔑 설정")
-    api_key = st.text_input("API Key를 입력하세요", type="password")
-    
-    if not api_key:
-        st.warning("👈 먼저 API 키를 넣어주세요!")
+    st.markdown(f"**{user['name']}** 님 ({'관리자' if user['role'] == 'admin' else '팀원'})")
+    if st.button("로그아웃", use_container_width=True):
+        for k in list(st.session_state.keys()):
+            del st.session_state[k]
+        st.rerun()
 
-# --- 메인 입력 화면 ---
-col1, col2 = st.columns(2)
-with col1:
-    topic = st.text_input("📝 오늘의 주제는?", placeholder="예: 30대 뱃살, 라운드숄더, 헬스장 이벤트")
-with col2:
-    target = st.selectbox("🎯 타겟 독자는 누구?", ["3040 직장인", "20대 대학생", "주부/산후", "헬스 초보", "전체"])
+pages = {
+    "블로그 작업": [
+        st.Page("views/home.py", title="홈", icon="🏠", default=True),
+        st.Page("views/keywords.py", title="1. 키워드 추천", icon="🔎"),
+        st.Page("views/competitors.py", title="2. 경쟁 글 분석", icon="🏆"),
+        st.Page("views/write.py", title="3. AI 글쓰기", icon="✍️"),
+        st.Page("views/posts.py", title="4. 이미지 · 업로드", icon="🖼️"),
+    ],
+}
+if user["role"] == "admin":
+    pages["관리"] = [st.Page("views/admin.py", title="관리자", icon="⚙️")]
 
-# --- AI 실행 버튼 ---
-if st.button("🚀 AI야, 블로그 기획해줘! (Click)", use_container_width=True):
-    if not api_key:
-        st.error("왼쪽 사이드바에 API Key가 비어있어요!")
-    elif not topic:
-        st.warning("주제를 입력해주세요!")
-    else:
-        # AI 설정
-        genai.configure(api_key=api_key)
-        
-        # 💡 [핵심 기술] 구글 서버를 뒤져서 내 키로 쓸 수 있는 모델을 '자동'으로 찾아옵니다.
-        my_model = 'gemini-1.0-pro' # 만약을 위한 기본값
-        for m in genai.list_models():
-            if 'generateContent' in m.supported_generation_methods:
-                my_model = m.name # 쓸 수 있는 모델을 발견하면 자동으로 입력!
-                break
-        
-        model = genai.GenerativeModel(my_model)
-        
-        # 프롬프트(명령서)
-        prompt = f"""
-        나는 울산 헬스장 'B-Move Gym' 블로그를 운영해.
-        주제: '{topic}'
-        타겟: '{target}'
-        
-        이 정보를 바탕으로 블로그 포스팅 가이드를 작성해줘.
-        1. [제목 추천]: 클릭률 높은 제목 5가지 (이모지 포함, 숫자/호기심 자극)
-        2. [본문 구성]: 서론-본론-결론 핵심 내용 요약 (전문성 강조)
-        3. [해시태그]: 인스타/블로그용 태그 10개
-        """
-        
-        with st.spinner("🧠 AI가 최신 트렌드를 분석 중입니다... (약 5~10초 소요)"):
-            try:
-                response = model.generate_content(prompt)
-                st.balloons() # 성공 축하 풍선 팡팡!
-                st.success(f"✅ 분석 완료! (사용한 인공지능: {my_model})")
-                st.markdown(response.text)
-            except Exception as e:
-                st.error(f"에러가 발생했습니다: {e}")
+st.navigation(pages).run()
