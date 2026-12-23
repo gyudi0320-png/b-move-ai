@@ -47,6 +47,24 @@ API 키는 관리자 화면에서 넣거나, `.streamlit/secrets.toml.example`�
    네이버 에디터 화면이 바뀌면 `tools/naver_upload.py`의 `SELECTORS`를 고쳐야 할 수 있습니다.
    짧은 시간에 많은 글을 자동으로 올리면 계정이 제한될 수 있으니 한 편씩 확인하며 올리세요.
 
+## 사무실 PC에 설치하기 (Windows)
+1. [python.org](https://www.python.org/downloads/)에서 Python 3.11 이상 설치 (설치 화면에서 **Add python.exe to PATH** 체크)
+2. GitHub에서 **Code → Download ZIP**으로 받아 원하는 곳(예: `C:\bmove`)에 압축 해제
+3. `install.bat` 더블클릭 → 설치
+4. `start.bat` 더블클릭 → 앱 실행. 창에 팀원 접속 주소(`http://192.168.x.x:8501`)가 나옵니다
+5. 팀원이 접속이 안 되면 `open-firewall.bat`을 **마우스 오른쪽 → 관리자 권한으로 실행**
+6. PC를 켤 때 자동 실행: `Win + R` → `shell:startup` 입력 → 열린 폴더에 `start.bat`의 바로가기를 넣기
+
+| 파일 | 하는 일 |
+|---|---|
+| `install.bat` | 가상환경과 패키지 설치 |
+| `start.bat` | 앱 실행, 접속 주소 표시 (창을 닫으면 앱이 꺼짐) |
+| `open-firewall.bat` | 8501 포트 허용 (관리자 권한) |
+| `backup.bat` | `data` 폴더를 `backups/날짜.zip`으로 백업 |
+| `update.bat` | 백업 후 최신 코드 받기 (Git 필요) |
+
+주의: PC가 절전 모드로 들어가면 팀원이 접속할 수 없습니다. 설정 → 전원에서 절전을 '안 함'으로 바꿔 주세요.
+
 ## 배포 시 주의
 - 데이터(계정, 글, 이미지)는 `data/` 폴더의 SQLite와 파일에 저장됩니다. Streamlit Community Cloud는 재시작하면 파일이 지워지므로, 팀이 계속 쓰려면 디스크가 유지되는 서버(사무실 PC, VPS, Railway/Render의 볼륨 등)에 올리세요.
 - 로그인 상태는 브라우저 탭 세션에만 유지됩니다(새로고침 시 다시 로그인).
