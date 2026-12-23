@@ -9,8 +9,8 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).parent.parent))
 import crm
 
-st.set_page_config(page_title="B-Move 카톡 발송", page_icon="💬", layout="wide")
-st.title("💬 카톡 이벤트 발송")
+st.set_page_config(page_title="B-Move 이벤트 발송", page_icon="💬", layout="wide")
+st.title("💬 카톡·문자 이벤트 발송")
 st.markdown("명단을 올리면 **미스자 · 이탈자 · 재등록 예상자**를 나눠서 대화하듯 이벤트를 알려드립니다.")
 
 now = datetime.now(crm.KST)
@@ -23,7 +23,6 @@ with st.sidebar:
     api_secret = st.text_input("솔라피 API Secret", type="password")
     pf_id = st.text_input("카카오 채널 pfId", help="솔라피에 카카오 채널을 연동하면 나오는 값입니다.")
     gemini_key = st.text_input("Gemini API Key (AI 문구용, 선택)", type="password")
-ready = all([api_key, api_secret, pf_id])
 
 
 def get_service():
@@ -50,9 +49,21 @@ def ai_templates(segment, event):
     return [t for t in found if t and not crm.template_error(t)]
 
 
+def ready(channel):
+    return bool(api_key and api_secret and (pf_id or channel == crm.SMS))
+
+
 tab_message, tab_send, tab_result = st.tabs(["1️⃣ 이벤트·문구", "2️⃣ 명단·발송", "3️⃣ 결과"])
 
 with tab_message:
+    settings["mode"] = st.radio("발송 방법", crm.MODES, crm.MODES.index(settings["mode"]), horizontal=True)
+    if settings["mode"] != crm.KAKAO_ONLY:
+        c1, c2 = st.columns(2)
+        settings["sender"] = c1.text_input("문자 발신번호", settings["sender"], placeholder="예: 052-000-0000",
+                                           help="솔라피에 미리 등록한 번호만 쓸 수 있습니다.")
+        settings["opt_out_number"] = c2.text_input(
+            "무료수신거부 번호", settings["opt_out_number"], help="기본값은 솔라피 공용 번호입니다.")
+        st.caption("문자에서는 이모지가 자동으로 빠지고, 버튼은 링크 주소로 들어갑니다.")
     st.caption("쓸 수 있는 빈칸: {이름} {헬스장} {이벤트} · 재등록 예상자는 {만료일} {남은기간}도 가능")
     for seg in crm.SEGMENTS:
         with st.expander(seg, expanded=True):
@@ -115,6 +126,7 @@ with tab_send:
             st.success("저장했습니다. 회원 정보가 바뀌면 다시 올려주세요.")
 
         history = crm.History()
+        channel = crm.SMS if settings["mode"] == crm.SMS_ONLY else crm.KAKAO
         found, skipped = crm.classify(members, settings, today)
         targets = history.filter_new(found, now, settings["cooldown_days"])
         for col, seg in zip(st.columns(3), crm.SEGMENTS):
@@ -137,42 +149,76 @@ with tab_send:
             pick = st.selectbox("받는 분", range(len(targets)),
                                 format_func=lambda i: f"{targets[i].name} ({targets[i].segment})")
             who = targets[pick]
-            preview = crm.render(who, settings, today, history.variant(who.phone))
-            st.code(preview, language=None, wrap_lines=True)
-
+            channels = {crm.KAKAO_THEN_SMS: [crm.KAKAO, crm.SMS], crm.KAKAO_ONLY: [crm.KAKAO]}.get(
+                settings["mode"], [crm.SMS])
             test_phone = st.text_input("내 번호로 먼저 받아보기", placeholder="010-0000-0000")
-            if st.button("🧪 테스트 1건 발송", disabled=not (ready and test_phone)):
+            for col, ch in zip(st.columns(len(channels)), channels):
+                preview = crm.render(who, settings, today, history.variant(who.phone), ch)
+                col.markdown(f"**{ch}**")
+                col.code(preview, language=None, wrap_lines=True)
+                if not col.button(f"🧪 테스트 {ch} 1건", disabled=not (ready(ch) and test_phone)):
+                    continue
                 phone = crm.clean_phone(test_phone)
                 if not phone:
-                    st.error("휴대폰 번호를 확인해 주세요.")
+                    col.error("휴대폰 번호를 확인해 주세요.")
                 elif not crm.in_send_window(now):
-                    st.error("광고 카톡은 09:00~20:30 사이에만 보낼 수 있습니다.")
+                    col.error("광고는 09:00~20:30 사이에만 보낼 수 있습니다.")
+                elif too_long := crm.length_error(preview, ch):
+                    col.error(too_long)
                 else:
                     try:
                         me = crm.Target("테스트", phone, who.segment, who.expiry, preview)
-                        get_service().send(crm.build_messages([me], settings, pf_id))
-                        st.success("접수했습니다. 카톡을 확인해 주세요. (채널 친구여야 도착합니다)")
+                        get_service().send(crm.build_messages([me], settings, pf_id, ch))
+                        col.success("접수했습니다. 휴대폰을 확인해 주세요."
+                                    + (" (채널 친구여야 도착합니다)" if ch == crm.KAKAO else ""))
                     except Exception as e:
-                        st.error(f"발송 오류: {e!r}")
+                        col.error(f"발송 오류: {e!r}")
 
-            agreed = st.checkbox(f"내용을 확인했고 {len(targets)}명에게 실제로 보냅니다.")
-            if st.button("🚀 카톡 보내기", type="primary", disabled=not (ready and agreed)):
+            agreed = st.checkbox(f"내용을 확인했고 {len(targets)}명에게 {channel}을 실제로 보냅니다."
+                                 .replace("문자을", "문자를"))
+            if st.button(f"🚀 {channel} 보내기", type="primary", disabled=not (ready(channel) and agreed)):
                 try:
-                    r = crm.send(targets, settings, pf_id, get_service(), history, now)
+                    r = crm.send(targets, settings, pf_id, get_service(), history, now, channel)
                     st.success(f"접수 {r['accepted']}명 · 접수 실패 {r['failed']}명. 도착 여부는 '결과'에서 확인하세요.")
                 except Exception as e:
                     st.error(f"발송 오류: {e!r}")
-            if not ready:
+            if not ready(channel):
                 st.caption("왼쪽에 솔라피 키와 pfId를 넣어야 보낼 수 있습니다.")
 
+        if settings["mode"] == crm.KAKAO_THEN_SMS:
+            st.divider()
+            st.subheader("카톡을 못 받은 분께 문자 보내기")
+            st.caption("카톡을 보내고 몇 분 뒤에 결과를 확인하세요. 전에 카톡을 받다가 못 받게 된 분은 "
+                       "채널을 차단한 것으로 보고 문자도 보내지 않습니다.")
+            if st.button("🔄 카톡 결과 확인", disabled=not ready(crm.SMS)):
+                try:
+                    waiting = history.refresh(get_service(), now)
+                    st.info(f"확인했습니다. 결과를 기다리는 카톡이 {waiting}건 있습니다.")
+                except Exception as e:
+                    st.error(f"조회 오류: {e!r}")
+            # 수신거부·동의·재등록 여부는 지금 올린 명단으로 다시 확인된 사람만 남는다
+            missed = [t for t in history.filter_fallback(found, now) if t.segment in chosen][: settings["daily_limit"]]
+            if missed:
+                sms_err = crm.settings_error(settings, today, {t.segment for t in missed})
+                if sms_err:
+                    st.warning(sms_err)
+                sms_ok = st.checkbox(f"카톡을 못 받은 {len(missed)}명에게 문자를 실제로 보냅니다.")
+                if st.button("📩 문자 보내기", type="primary", disabled=not (ready(crm.SMS) and sms_ok and not sms_err)):
+                    try:
+                        r = crm.send(missed, settings, pf_id, get_service(), history, now, crm.SMS, fallback=True)
+                        st.success(f"문자 접수 {r['accepted']}명 · 접수 실패 {r['failed']}명")
+                    except Exception as e:
+                        st.error(f"발송 오류: {e!r}")
+            else:
+                st.info("지금 문자로 보낼 분이 없습니다.")
+
 with tab_result:
-    st.caption("채널 친구가 아닌 분은 접수가 되어도 도착하지 않습니다. 상세 사유는 솔라피 콘솔에서 볼 수 있어요.")
-    if st.button("🔄 최근 발송 결과 조회", disabled=not ready):
-        rows = []
+    st.caption("'카톡실패'는 채널 친구가 아닌 분 등 카톡을 못 받은 분입니다. 상세 사유는 솔라피 콘솔에서 볼 수 있어요.")
+    if st.button("🔄 최근 발송 결과 조회", disabled=not ready(crm.SMS)):
         try:
-            for group_id, sent_at, total in crm.History().groups():
-                count = get_service().get_group(group_id).count
-                rows.append([sent_at[:16].replace("T", " "), total, count.sent_success, count.sent_pending, group_id])
-            st.dataframe(pd.DataFrame(rows, columns=["보낸 시각", "인원", "도착", "대기 중", "그룹 ID"]), hide_index=True)
+            log = crm.History()
+            log.refresh(get_service(), now)
+            rows = [[at[:16].replace("T", " "), ch, status, n] for at, ch, status, n in log.summary()]
+            st.dataframe(pd.DataFrame(rows, columns=["보낸 시각", "방법", "상태", "인원"]), hide_index=True)
         except Exception as e:
             st.error(f"조회 오류: {e!r}")

@@ -22,19 +22,26 @@ def members(*rows):
 @pytest.fixture
 def settings():
     s = crm.load_settings("없는파일")
+    s["sender"] = "052-000-0000"
     s["events"] = {k: "1개월 추가 혜택" for k in crm.SEGMENTS}
     return s
 
 
 class Service:
     def __init__(self, error=None, failed=()):
-        self.error, self.failed, self.sent = error, failed, []
+        self.error, self.failed, self.sent, self.codes = error, failed, [], {}
 
     def send(self, messages):
         self.sent += messages
         if self.error:
             raise self.error
         return NS(group_info=NS(group_id="G1"), failed_message_list=[NS(to=p) for p in self.failed])
+
+    def get_messages(self, query):
+        items = list(self.codes.items())
+        i = int(query.start_key or 0)  # 한 쪽에 한 건씩 돌려줘 쪽 넘김까지 확인
+        page = {str(i): NS(to=items[i][0], status_code=items[i][1])} if items else {}
+        return NS(message_list=page, next_key=str(i + 1) if i + 1 < len(items) else None)
 
 
 def test_classify(settings):
@@ -132,7 +139,7 @@ def test_auto_send(settings, tmp_path, monkeypatch, capsys):
     for name, file in [("MEMBERS_PATH", "m.xlsx"), ("SETTINGS_PATH", "s.json"), ("HISTORY_PATH", "h.db")]:
         monkeypatch.setattr(crm, name, tmp_path / file)
     monkeypatch.setattr(crm, "load_settings", lambda: settings)
-    monkeypatch.setattr(crm.History.__init__, "__defaults__", (tmp_path / "h.db",))
+    monkeypatch.setattr(auto_send.time, "sleep", lambda s: None)
     members(["연장", "010-0000-0003", "", "2026-12-30", "Y", ""]).to_excel(tmp_path / "m.xlsx", index=False)
     service = Service()
     monkeypatch.setattr("solapi.SolapiMessageService", lambda k, s: service)
@@ -143,3 +150,66 @@ def test_auto_send(settings, tmp_path, monkeypatch, capsys):
     assert auto_send.main(["--send"], NOW) == 0
     assert auto_send.main(["--send"], NOW.replace(minute=9)) == 0
     assert len(service.sent) == 1
+
+    service.codes = {"01000000003": "3102"}
+    assert auto_send.main(["--send"], NOW.replace(minute=20)) == 0
+    assert auto_send.main(["--send"], NOW.replace(minute=30)) == 0
+    assert [m.type for m in service.sent] == [None, "LMS"]
+
+
+def test_sms_payload_and_text(settings):
+    settings.update(button_name="예약", button_url="https://example.com")
+    t = crm.Target("홍길동", "01000000001", crm.MISS)
+    t.text = crm.render(t, settings, TODAY, 0, crm.SMS)
+    assert t.text.startswith("(광고) B-Move Gym") and t.text.endswith("무료수신거부 080-500-4233")
+    assert "😊" not in t.text and "예약: https://example.com" in t.text and "문의 052-000-0000" in t.text
+    m = crm.build_messages([t], settings, "", crm.SMS)[0].model_dump(exclude_none=True, by_alias=True)
+    assert (m["from"], m["type"], m["subject"]) == ("0520000000", "LMS", "(광고) B-Move Gym")
+    assert "kakaoOptions" not in m
+
+
+def test_fallback_only_to_kakao_failures(settings, tmp_path):
+    h, s = crm.History(tmp_path / "h.db"), Service()
+    people = [crm.Target(str(i), f"0100000000{i}", crm.MISS) for i in range(4)]
+    crm.send(people, settings, "PF", s, h, NOW)
+    s.codes = {"01000000000": "4000", "01000000001": "3102", "01000000002": "3000", "01000000003": "1030"}
+    assert h.refresh(s, NOW) == 1
+    # 계정 문제로 안 나간 3번은 문자가 아니라 카톡으로 다시 보낼 수 있다
+    assert [t.name for t in h.filter_new(people, NOW, 30)] == ["3"]
+    s.sent, later = [], NOW.replace(minute=5)
+    crm.send(people, settings, "PF", s, h, later, crm.SMS, fallback=True)
+    crm.send(people, settings, "PF", s, h, later.replace(minute=6), crm.SMS, fallback=True)
+    assert [m.to for m in s.sent] == ["01000000001"]
+
+
+def test_blocked_channel_is_treated_as_opt_out(settings, tmp_path):
+    h, s, t = crm.History(tmp_path / "h.db"), Service(), [crm.Target("가", "01000000001", crm.MISS)]
+    crm.send(t, settings, "PF", s, h, NOW)
+    s.codes = {"01000000001": "4000"}
+    h.refresh(s, NOW)
+    later = NOW + crm.timedelta(days=40)
+    settings["event_end"] = ""
+    crm.send(t, settings, "PF", s, h, later)
+    s.codes = {"01000000001": "3102"}
+    h.refresh(s, later)
+    assert h.filter_fallback(t, later) == []
+    assert h.filter_new(t, later + crm.timedelta(days=400), 30) == []
+
+
+def test_fallback_rejected_request_can_retry_but_timeout_cannot(settings, tmp_path):
+    h, t = crm.History(tmp_path / "h.db"), [crm.Target("가", "01000000001", crm.MISS)]
+    s = Service()
+    crm.send(t, settings, "PF", s, h, NOW)
+    s.codes = {"01000000001": "3104"}
+    h.refresh(s, NOW)
+    for minute, error, left in [(1, httpx.ConnectError("x"), 1), (2, httpx.ReadTimeout("x"), 0)]:
+        with pytest.raises(type(error)):
+            crm.send(t, settings, "PF", Service(error), h, NOW.replace(minute=minute), crm.SMS, fallback=True)
+        assert len(h.filter_fallback(t, NOW.replace(minute=minute))) == left
+
+
+def test_sms_needs_sender_and_080(settings):
+    assert crm.settings_error(settings, TODAY, crm.SEGMENTS) is None
+    assert "080" in crm.settings_error({**settings, "opt_out_number": "02-123-4567"}, TODAY, [])
+    assert "발신번호" in crm.settings_error({**settings, "sender": ""}, TODAY, [])
+    assert crm.settings_error({**settings, "sender": "", "mode": crm.KAKAO_ONLY}, TODAY, []) is None

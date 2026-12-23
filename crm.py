@@ -19,15 +19,24 @@ HISTORY_PATH = DATA_DIR / "history.db"
 MISS, LAPSED, RENEWAL = "미스자", "이탈자", "재등록 예상자"
 SEGMENTS = [MISS, LAPSED, RENEWAL]
 
+KAKAO, SMS = "카톡", "문자"
+KAKAO_THEN_SMS, KAKAO_ONLY, SMS_ONLY = "카톡 먼저, 못 받은 분은 문자", "카톡만", "문자만"
+MODES = [KAKAO_THEN_SMS, KAKAO_ONLY, SMS_ONLY]
+
 REQUIRED_COLUMNS = ["이름", "전화번호", "상담일", "만료일", "마케팅동의", "수신거부"]
 YES = {"y", "yes", "o", "ㅇ", "예", "네", "동의", "true", "1", "거부"}
 
 # 광고성 카카오톡은 20:50~08:00 발송이 제한된다. 여유를 두고 막는다.
 SEND_FROM, SEND_UNTIL = time(9, 0), time(20, 30)
-MAX_TEXT = 1300
+MAX_TEXT = 1300        # 카톡: 글자 수
+MAX_SMS_BYTES = 2000   # 장문 문자: 바이트 수
+FALLBACK_DAYS = 3      # 카톡이 실패한 지 이 기간 안에만 문자로 다시 보낸다
 
 DEFAULT_SETTINGS = {
     "gym_name": "B-Move Gym",
+    "mode": KAKAO_THEN_SMS,
+    "sender": "",                    # 솔라피에 등록한 발신번호
+    "opt_out_number": "080-500-4233",  # 솔라피 공용 무료수신거부 번호
     "renewal_days": 14,       # 만료 며칠 전부터 재등록 예상자로 볼지
     "lapsed_max_days": 180,   # 만료 후 며칠까지 이탈자로 볼지
     "miss_min_days": 2,       # 상담 후 며칠 지나야 보낼지
@@ -175,7 +184,7 @@ def template_error(template):
     return None
 
 
-def render(target, settings, today, variant=0):
+def render(target, settings, today, variant=0, channel=KAKAO):
     templates = settings["templates"][target.segment]
     template = templates[variant % len(templates)]
     left = (target.expiry - today).days if target.expiry else 0
@@ -188,7 +197,23 @@ def render(target, settings, today, variant=0):
     }
     body = re.sub(r"\{([^{}]*)\}", lambda m: values[m.group(1)], template)
     # 광고 표기와 수신거부 안내는 법적 의무라 문구 편집과 상관없이 항상 붙인다
-    return f"(광고) {settings['gym_name']}\n\n{body}\n\n수신거부: 채널 홈에서 채널 차단"
+    if channel == KAKAO:
+        return f"(광고) {settings['gym_name']}\n\n{body}\n\n수신거부: 채널 홈에서 채널 차단"
+    if settings["button_url"]:
+        body += f"\n\n{settings['button_name']}: {settings['button_url']}"
+    text = (f"(광고) {settings['gym_name']}\n\n{body}\n\n"
+            f"문의 {settings['sender']}\n무료수신거부 {settings['opt_out_number']}")
+    # 문자는 이모지를 표시하지 못한다
+    text = text.encode("cp949", "ignore").decode("cp949")
+    return "\n".join(line.rstrip() for line in text.split("\n"))
+
+
+def length_error(text, channel):
+    if channel == KAKAO and len(text) > MAX_TEXT:
+        return f"카톡 문구가 {MAX_TEXT}자를 넘습니다."
+    if channel == SMS and len(text.encode("cp949")) > MAX_SMS_BYTES:
+        return f"문자 문구가 {MAX_SMS_BYTES}바이트(한글 약 1,000자)를 넘습니다."
+    return None
 
 
 def settings_error(settings, today, segments):
@@ -204,37 +229,59 @@ def settings_error(settings, today, segments):
                 return f"{s} 문구 오류: {err}"
     if bool(settings["button_name"]) != bool(settings["button_url"]):
         return "버튼 이름과 버튼 링크는 둘 다 넣거나 둘 다 비워야 합니다."
+    if settings["mode"] != KAKAO_ONLY:
+        if not re.fullmatch(r"\d{8,11}", re.sub(r"[\s-]", "", settings["sender"])):
+            return "문자를 보내려면 솔라피에 등록한 발신번호가 필요합니다. (카톡만 쓰려면 발송 방법을 '카톡만'으로)"
+        if not re.fullmatch(r"080\d{7,8}", re.sub(r"[\s-]", "", settings["opt_out_number"])):
+            return "무료수신거부 번호는 080 번호여야 합니다."
     return None
 
 
 # ---------- 발송 기록 ----------
+# 상태: 확인필요(결과 모름) → 접수 → 도착
+#       실패(나가지 않음, 다시 보내도 됨) / 카톡실패(문자로 다시 보낼 대상) / 문자실패
+#       차단추정(전에는 카톡을 받았는데 이제 못 받음. 수신거부로 보고 다시 보내지 않음)
 class History:
     """보내기 '전에' 기록해서, 중간에 꺼지거나 두 번 눌러도 같은 사람에게 또 가지 않게 한다."""
 
-    def __init__(self, path=HISTORY_PATH):
-        Path(path).parent.mkdir(exist_ok=True)
+    def __init__(self, path=None):
+        path = Path(path or HISTORY_PATH)
+        path.parent.mkdir(exist_ok=True)
         self.db = sqlite3.connect(path, timeout=30, isolation_level=None)
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, phone TEXT, segment TEXT,"
-            " sent_at TEXT, status TEXT, group_id TEXT)"
+            " sent_at TEXT, status TEXT, group_id TEXT, channel TEXT DEFAULT '카톡')"
         )
-
-    def _recent(self, now, cooldown_days):
-        since = (now - timedelta(days=cooldown_days)).isoformat()
-        return {p for (p,) in self.db.execute(
-            "SELECT phone FROM sends WHERE status != '실패' AND sent_at > ?", (since,))}
+        if "channel" not in [c[1] for c in self.db.execute("PRAGMA table_info(sends)")]:
+            self.db.execute("ALTER TABLE sends ADD COLUMN channel TEXT DEFAULT '카톡'")
 
     def filter_new(self, targets, now, cooldown_days):
-        recent = self._recent(now, cooldown_days)
+        since = (now - timedelta(days=cooldown_days)).isoformat()
+        recent = {p for (p,) in self.db.execute(
+            "SELECT phone FROM sends WHERE status = '차단추정' OR (status != '실패' AND sent_at > ?)", (since,))}
         return [t for t in targets if t.phone not in recent]
 
-    def reserve(self, targets, now, cooldown_days):
+    def filter_fallback(self, targets, now):
+        """카톡을 못 받아서 문자로 보낼 사람만 남긴다."""
+        since = (now - timedelta(days=FALLBACK_DAYS)).isoformat()
+        phones = {p for (p,) in self.db.execute(
+            "SELECT phone FROM sends WHERE status = '카톡실패' AND sent_at > ?", (since,))}
+        return [t for t in targets if t.phone in phones]
+
+    def reserve(self, targets, now, cooldown_days, channel=KAKAO, fallback=False):
         self.db.execute("BEGIN IMMEDIATE")
         try:
-            fresh = self.filter_new(targets, now, cooldown_days)
-            self.db.executemany(
-                "INSERT INTO sends (phone, segment, sent_at, status) VALUES (?, ?, ?, '확인필요')",
-                [(t.phone, t.segment, now.isoformat()) for t in fresh])
+            if fallback:
+                fresh = self.filter_fallback(targets, now)
+                self.db.executemany(
+                    "UPDATE sends SET status = '확인필요', channel = ?, sent_at = ?, group_id = NULL"
+                    " WHERE phone = ? AND status = '카톡실패'",
+                    [(channel, now.isoformat(), t.phone) for t in fresh])
+            else:
+                fresh = self.filter_new(targets, now, cooldown_days)
+                self.db.executemany(
+                    "INSERT INTO sends (phone, segment, sent_at, status, channel) VALUES (?, ?, ?, '확인필요', ?)",
+                    [(t.phone, t.segment, now.isoformat(), channel) for t in fresh])
             self.db.execute("COMMIT")
         except BaseException:
             self.db.execute("ROLLBACK")
@@ -246,10 +293,40 @@ class History:
             "UPDATE sends SET status = ?, group_id = ? WHERE phone = ? AND sent_at = ?",
             [(status, group_id, p, now.isoformat()) for p in phones])
 
-    def groups(self, limit=10):
+    def refresh(self, service, now):
+        """접수된 메시지가 실제로 도착했는지 솔라피에서 확인하고, 아직 대기 중인 수를 돌려준다."""
+        since = (now - timedelta(days=7)).isoformat()
+        groups = self.db.execute(
+            "SELECT DISTINCT group_id FROM sends WHERE status = '접수' AND sent_at > ?", (since,)).fetchall()
+        for (group_id,) in groups:
+            codes = fetch_status_codes(service, group_id)
+            waiting = self.db.execute(
+                "SELECT id, phone, channel FROM sends WHERE status = '접수' AND group_id = ?", (group_id,)).fetchall()
+            for row_id, phone, channel in waiting:
+                status = self._final_status(codes.get(phone), phone, channel)
+                if status:
+                    self.db.execute("UPDATE sends SET status = ? WHERE id = ?", (status, row_id))
         return self.db.execute(
-            "SELECT group_id, MIN(sent_at), COUNT(*) FROM sends WHERE group_id != ''"
-            " GROUP BY group_id ORDER BY 2 DESC LIMIT ?", (limit,)).fetchall()
+            "SELECT COUNT(*) FROM sends WHERE status = '접수' AND channel = ? AND sent_at > ?",
+            (KAKAO, since)).fetchone()[0]
+
+    def _final_status(self, code, phone, channel):
+        if not code or code in {"2000", "3000"}:  # 접수됨, 결과 대기
+            return None
+        if code == "4000":
+            return "도착"
+        if channel == SMS:
+            return "문자실패"
+        if not code.startswith("3"):  # 받는 분이 아니라 계정·설정 문제
+            return "실패"
+        received_before = self.db.execute(
+            "SELECT 1 FROM sends WHERE phone = ? AND channel = ? AND status = '도착'", (phone, KAKAO)).fetchone()
+        return "차단추정" if received_before else "카톡실패"
+
+    def summary(self, limit=10):
+        return self.db.execute(
+            "SELECT sent_at, channel, status, COUNT(*) FROM sends GROUP BY 1, 2, 3 ORDER BY 1 DESC LIMIT ?",
+            (limit * 4,)).fetchall()
 
     def variant(self, phone):
         """지난번과 다른 문구가 나가도록 지금까지 보낸 횟수를 쓴다."""
@@ -262,8 +339,30 @@ def in_send_window(now):
     return SEND_FROM <= now.astimezone(KST).time() <= SEND_UNTIL
 
 
-def build_messages(targets, settings, pf_id):
-    from solapi.model import KakaoOption, RequestMessage
+def fetch_status_codes(service, group_id):
+    from solapi.model.request.messages.get_messages import GetMessagesRequest
+
+    codes, start_key = {}, None
+    while True:
+        query = {"group_id": group_id, "limit": 100}
+        if start_key:
+            query["start_key"] = start_key
+        page = service.get_messages(GetMessagesRequest(**query))
+        codes.update({m.to: m.status_code for m in page.message_list.values()})
+        if not page.next_key or page.next_key == start_key:
+            return codes
+        start_key = page.next_key
+
+
+def build_messages(targets, settings, pf_id, channel=KAKAO):
+    from solapi.model import KakaoOption, MessageType, RequestMessage
+
+    if channel == SMS:
+        # 광고 문자는 제목과 본문 모두 (광고)로 시작해야 한다. 제목은 40바이트까지.
+        subject = f"(광고) {settings['gym_name']}".encode("cp949", "ignore")[:40].decode("cp949", "ignore")
+        sender = re.sub(r"\D", "", settings["sender"])
+        return [RequestMessage(from_=sender, to=t.phone, text=t.text, subject=subject, type=MessageType.LMS)
+                for t in targets]
 
     bms = {"targeting": "I", "chatBubbleType": "TEXT", "adult": False}
     if settings["button_url"]:
@@ -282,21 +381,25 @@ def _definitely_not_sent(error):
     return type(error) is Exception and len(error.args) == 2 and error.args[0] != "UnknownError"
 
 
-def send(targets, settings, pf_id, service, history, now, limit=None):
-    """접수 결과를 {'accepted', 'failed', 'group_id'}로 돌려준다. 접수는 '도착'과 다르다."""
+def send(targets, settings, pf_id, service, history, now, channel=KAKAO, fallback=False):
+    """fallback=True면 카톡을 못 받은 분에게만 보낸다.
+    접수 결과를 {'accepted', 'failed', 'group_id'}로 돌려준다. 접수는 '도착'과 다르다."""
     if not in_send_window(now):
-        raise ValueError(f"광고 카톡은 {SEND_FROM:%H:%M}~{SEND_UNTIL:%H:%M} 사이에만 보낼 수 있습니다.")
+        raise ValueError(f"광고는 {SEND_FROM:%H:%M}~{SEND_UNTIL:%H:%M} 사이에만 보낼 수 있습니다.")
     today = now.astimezone(KST).date()
     if err := settings_error(settings, today, {t.segment for t in targets}):
         raise ValueError(err)
-    fresh = history.filter_new(targets, now, settings["cooldown_days"])
-    fresh = fresh[: settings["daily_limit"] if limit is None else limit]
+    if fallback:
+        fresh = history.filter_fallback(targets, now)
+    else:
+        fresh = history.filter_new(targets, now, settings["cooldown_days"])
+    fresh = fresh[: settings["daily_limit"]]
     for t in fresh:
-        t.text = render(t, settings, today, history.variant(t.phone))
-        if len(t.text) > MAX_TEXT:
-            raise ValueError(f"{t.segment} 문구가 {MAX_TEXT}자를 넘습니다.")
-    messages = build_messages(fresh, settings, pf_id)
-    reserved = {t.phone for t in history.reserve(fresh, now, settings["cooldown_days"])}
+        t.text = render(t, settings, today, history.variant(t.phone), channel)
+        if err := length_error(t.text, channel):
+            raise ValueError(f"{t.segment}: {err}")
+    messages = build_messages(fresh, settings, pf_id, channel)
+    reserved = {t.phone for t in history.reserve(fresh, now, settings["cooldown_days"], channel, fallback)}
     messages = [m for m in messages if m.to in reserved]
     if not messages:
         return {"accepted": 0, "failed": 0, "group_id": ""}
@@ -304,11 +407,11 @@ def send(targets, settings, pf_id, service, history, now, limit=None):
         response = service.send(messages)
     except Exception as e:
         if _definitely_not_sent(e):
-            history.finish(reserved, now, "실패")
+            history.finish(reserved, now, "카톡실패" if fallback else "실패")
         # 그 외에는 실제로 나갔을 수도 있으므로 '확인필요'로 남겨 재발송을 막는다
         raise
     group_id = response.group_info.group_id
     failed = {f.to for f in response.failed_message_list or []} & reserved
     history.finish(reserved - failed, now, "접수", group_id)
-    history.finish(failed, now, "실패", group_id)
+    history.finish(failed, now, "문자실패" if channel == SMS else "실패", group_id)
     return {"accepted": len(reserved - failed), "failed": len(failed), "group_id": group_id}
