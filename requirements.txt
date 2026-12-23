@@ -1,2 +1,6 @@
 streamlit
 google-generativeai
+pandas
+openpyxl
+solapi>=5.0.3,<6
+tzdata
