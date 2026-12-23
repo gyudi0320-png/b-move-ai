@@ -53,7 +53,8 @@ def ready(channel):
     return bool(api_key and api_secret and (pf_id or channel == crm.SMS))
 
 
-tab_message, tab_send, tab_result = st.tabs(["1️⃣ 이벤트·문구", "2️⃣ 명단·발송", "3️⃣ 결과"])
+tab_message, tab_send, tab_direct, tab_result = st.tabs(["1️⃣ 이벤트·문구", "2️⃣ 명단·발송", "3️⃣ 복사해서 직접 보내기", "4️⃣ 결과"])
+found = None
 
 with tab_message:
     settings["mode"] = st.radio("발송 방법", crm.MODES, crm.MODES.index(settings["mode"]), horizontal=True)
@@ -211,6 +212,46 @@ with tab_send:
                         st.error(f"발송 오류: {e!r}")
             else:
                 st.info("지금 문자로 보낼 분이 없습니다.")
+
+with tab_direct:
+    st.caption("문구 오른쪽 위 복사 버튼을 누르고 카톡에 붙여넣어 보낸 뒤 '보냈어요'를 눌러주세요. "
+               "표시한 분은 자동 발송에서도 빠져서 두 번 가지 않습니다. 솔라피 키는 필요 없습니다.")
+    if not crm.in_send_window(now):
+        st.warning("광고는 밤 9시부터 아침 8시까지 보낼 수 없습니다. 지금은 복사만 해두고 09:00~20:30에 보내주세요.")
+
+    def mark_sent(target):
+        crm.History().mark_direct(target, datetime.now(crm.KST), settings["cooldown_days"])
+        st.session_state["last_direct"] = (target.name, target.phone)
+
+    def undo_sent():
+        crm.History().undo_direct(st.session_state.pop("last_direct")[1])
+
+    if last := st.session_state.get("last_direct"):
+        c1, c2 = st.columns([4, 1])
+        c1.success(f"{last[0]}님을 보낸 것으로 표시했습니다.")
+        c2.button("↩️ 취소", on_click=undo_sent)
+
+    if found is None:
+        st.info("'명단·발송' 탭에서 회원 명단을 먼저 올려주세요.")
+    else:
+        group = st.selectbox("그룹", ["전체"] + crm.SEGMENTS)
+        waiting = history.filter_new(found, now, settings["cooldown_days"]) + history.filter_fallback(found, now)
+        waiting = [t for t in waiting if group in ("전체", t.segment)]
+        # 직접 보낼 때는 문자 발신번호가 없어도 된다
+        direct_err = crm.settings_error({**settings, "mode": crm.KAKAO_ONLY}, today, {t.segment for t in waiting})
+        if not waiting:
+            st.info("보낼 분이 없습니다.")
+        elif direct_err:
+            st.warning(direct_err)
+        else:
+            st.write(f"**남은 분 {len(waiting)}명**" + (" (20명씩 표시)" if len(waiting) > 20 else ""))
+            for t in waiting[:20]:
+                with st.container(border=True):
+                    c1, c2 = st.columns([4, 1])
+                    c1.markdown(f"**{t.name}** · {t.segment} · {t.phone[:3]}-{t.phone[3:7]}-{t.phone[7:]}")
+                    c2.button("✅ 보냈어요", key=f"sent_{t.phone}", on_click=mark_sent, args=(t,))
+                    st.code(crm.render(t, settings, today, history.variant(t.phone), crm.DIRECT),
+                            language=None, wrap_lines=True)
 
 with tab_result:
     st.caption("'카톡실패'는 채널 친구가 아닌 분 등 카톡을 못 받은 분입니다. 상세 사유는 솔라피 콘솔에서 볼 수 있어요.")

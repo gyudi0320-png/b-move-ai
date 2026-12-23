@@ -19,7 +19,7 @@ HISTORY_PATH = DATA_DIR / "history.db"
 MISS, LAPSED, RENEWAL = "미스자", "이탈자", "재등록 예상자"
 SEGMENTS = [MISS, LAPSED, RENEWAL]
 
-KAKAO, SMS = "카톡", "문자"
+KAKAO, SMS, DIRECT = "카톡", "문자", "직접"  # 직접: 매니저가 개인 카톡에 붙여넣어 보냄
 KAKAO_THEN_SMS, KAKAO_ONLY, SMS_ONLY = "카톡 먼저, 못 받은 분은 문자", "카톡만", "문자만"
 MODES = [KAKAO_THEN_SMS, KAKAO_ONLY, SMS_ONLY]
 
@@ -201,6 +201,8 @@ def render(target, settings, today, variant=0, channel=KAKAO):
         return f"(광고) {settings['gym_name']}\n\n{body}\n\n수신거부: 채널 홈에서 채널 차단"
     if settings["button_url"]:
         body += f"\n\n{settings['button_name']}: {settings['button_url']}"
+    if channel == DIRECT:
+        return f"(광고) {settings['gym_name']}\n\n{body}\n\n수신거부: 원치 않으시면 이 대화에 '거부'라고 답해주세요"
     text = (f"(광고) {settings['gym_name']}\n\n{body}\n\n"
             f"문의 {settings['sender']}\n무료수신거부 {settings['opt_out_number']}")
     # 문자는 이모지를 표시하지 못한다
@@ -240,6 +242,7 @@ def settings_error(settings, today, segments):
 # ---------- 발송 기록 ----------
 # 상태: 확인필요(결과 모름) → 접수 → 도착
 #       실패(나가지 않음, 다시 보내도 됨) / 카톡실패(문자로 다시 보낼 대상) / 문자실패
+#       직접발송(매니저가 개인 카톡으로 보냈다고 표시)
 #       차단추정(전에는 카톡을 받았는데 이제 못 받음. 수신거부로 보고 다시 보내지 않음)
 class History:
     """보내기 '전에' 기록해서, 중간에 꺼지거나 두 번 눌러도 같은 사람에게 또 가지 않게 한다."""
@@ -292,6 +295,17 @@ class History:
         self.db.executemany(
             "UPDATE sends SET status = ?, group_id = ? WHERE phone = ? AND sent_at = ?",
             [(status, group_id, p, now.isoformat()) for p in phones])
+
+    def mark_direct(self, target, now, cooldown_days):
+        """직접 보냈다고 표시한다. 이후 자동 발송에서도 재발송 간격만큼 빠진다."""
+        fallback = bool(self.filter_fallback([target], now))
+        if self.reserve([target], now, cooldown_days, DIRECT, fallback):
+            self.finish([target.phone], now, "직접발송")
+
+    def undo_direct(self, phone):
+        self.db.execute(
+            "UPDATE sends SET status = '실패' WHERE id ="
+            " (SELECT MAX(id) FROM sends WHERE phone = ? AND status = '직접발송')", (phone,))
 
     def refresh(self, service, now):
         """접수된 메시지가 실제로 도착했는지 솔라피에서 확인하고, 아직 대기 중인 수를 돌려준다."""

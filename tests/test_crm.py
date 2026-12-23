@@ -213,3 +213,20 @@ def test_sms_needs_sender_and_080(settings):
     assert "080" in crm.settings_error({**settings, "opt_out_number": "02-123-4567"}, TODAY, [])
     assert "발신번호" in crm.settings_error({**settings, "sender": ""}, TODAY, [])
     assert crm.settings_error({**settings, "sender": "", "mode": crm.KAKAO_ONLY}, TODAY, []) is None
+
+
+def test_direct_mark_blocks_other_channels_and_can_undo(settings, tmp_path):
+    h, s = crm.History(tmp_path / "h.db"), Service()
+    a, b = targets()
+    h.mark_direct(a, NOW, 30)
+    assert h.filter_new([a, b], NOW, 30) == [b]
+    h.undo_direct(a.phone)
+    assert h.filter_new([a, b], NOW, 30) == [a, b]
+    # 카톡을 못 받은 분께 직접 보내면 문자는 가지 않는다
+    crm.send([b], settings, "PF", s, h, NOW)
+    s.codes = {b.phone: "3102"}
+    h.refresh(s, NOW)
+    h.mark_direct(b, NOW.replace(minute=5), 30)
+    assert h.filter_fallback([b], NOW.replace(minute=6)) == [] and h.filter_new([b], NOW, 30) == []
+    text = crm.render(b, settings, TODAY, 0, crm.DIRECT)
+    assert text.startswith("(광고)") and "거부" in text and "😊" in text
