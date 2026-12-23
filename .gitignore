@@ -1,0 +1,7 @@
+data/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+.pytest_cache/
+backups/
+.venv/
